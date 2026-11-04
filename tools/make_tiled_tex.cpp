@@ -2,12 +2,8 @@
 //
 //   make_tiled_tex <in.jpg|png> <out.ttx> [--srgb] [--tile N] [--upscale K]
 //
-// File layout (little endian):
-//   TtxHeader | TtxMip[mipCount] | tile data
-// Every tile has the same size ((tile + 2*border)^2 RGBA8 texels, border texels wrapped from the
-// neighbouring tiles), so tile (mip, tx, ty) lives at
-//   dataOffset + (mip.firstTile + ty * mip.tilesX + tx) * tileBytes
-// which lets a streamer fetch any tile with a single seek+read.
+// See ttx_format.h for the file layout: fixed-size tiles, so a streamer can fetch any tile
+// with a single seek+read.
 // Mips are box-filtered down to 1x1 (in linear light for sRGB textures).
 
 #include <algorithm>
@@ -23,23 +19,9 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "../third_party/stb_image.h"
+#include "../ttx_format.h"
 
-#pragma pack(push, 1)
-struct TtxHeader {
-    char magic[4];          // "TTX1"
-    uint32_t width, height; // mip 0 size
-    uint32_t tileSize;      // payload texels per tile edge
-    uint32_t border;        // extra wrapped texels around each tile
-    uint32_t mipCount;
-    uint32_t srgb;          // 1 = color data stored sRGB-encoded
-    uint32_t tileBytes;     // bytes per stored tile
-    uint64_t dataOffset;    // file offset of the first tile
-    uint64_t totalTiles;
-};
-struct TtxMip {
-    uint32_t width, height, tilesX, tilesY, firstTile;
-};
-#pragma pack(pop)
+
 
 static float srgbToLinear(float c) {
     return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);

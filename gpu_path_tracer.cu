@@ -14,15 +14,15 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 #include <chrono>
 
-#define STB_IMAGE_IMPLEMENTATION
-#include "third_party/stb_image.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "third_party/stb_image_write.h"
 #include "third_party/mini_json.h"
+#include "ttx_format.h"
 
 using json = MiniJson;
 
@@ -88,18 +88,18 @@ struct Sphere {
     float refractiveIndex;
 };
 
-// glTF metallic-roughness material. A texture object of 0 means "no texture".
+// glTF metallic-roughness material. Texture fields are virtual texture indices, -1 = none.
 struct PbrMaterial {
     Vec3 baseColor;
     float metallic;
     Vec3 emissive;
     float roughness;
     float normalScale;
-    cudaTextureObject_t baseTex;
-    cudaTextureObject_t metalRoughTex;   // G = roughness, B = metallic
-    cudaTextureObject_t emissiveTex;
-    cudaTextureObject_t occlusionTex;    // R = ambient occlusion
-    cudaTextureObject_t normalTex;
+    int baseTex;
+    int metalRoughTex;   // G = roughness, B = metallic
+    int emissiveTex;
+    int occlusionTex;    // R = ambient occlusion
+    int normalTex;
 };
 
 struct Triangle {
@@ -122,6 +122,20 @@ struct Camera {
     Vec3 lowerLeft;
     Vec3 horizontal;
     Vec3 vertical;
+    float pixelSpread;   // ray cone angle of one pixel (radians)
+};
+
+// Virtual texture description (device copy of a .ttx header). Page id of tile (mip, tx, ty) is
+// pageOffset + mips[mip].firstTile + ty * tilesX + tx.
+struct VTexMip {
+    int width, height, tilesX, firstTile;
+};
+struct VTex {
+    int width, height, mipCount, srgb, pageOffset;
+    VTexMip mips[kTtxMaxMips];
+};
+struct VTStats {   // per-thread counters, flushed to Scene::counters at the end of the kernel
+    unsigned int lookups, misses, fallbackLevels;
 };
 
 struct Scene {
@@ -132,6 +146,13 @@ struct Scene {
     const Triangle* triangles;
     int nodeCount;
     const PbrMaterial* materials;
+    // Virtual textures
+    const VTex* vtex;
+    const int* pageTable;            // page id -> pool slot, or -1 if not resident
+    const unsigned char* pool;       // tile pool (the simulated GPU memory)
+    int tileSize, border, tileBytes;
+    float lodBias;
+    unsigned long long* counters;    // lookups, misses, fallbackLevels
 };
 
 struct HitRecord {
@@ -315,15 +336,96 @@ __device__ Vec3 skyColor(const Ray& ray) {
     return (1.0f - t) * white + t * skyBlue;
 }
 
-__device__ inline Vec3 sampleRGB(cudaTextureObject_t tex, float u, float v) {
-    float4 c = tex2D<float4>(tex, u, v);
+// ---------------------------------------------------------------------------------------
+// Virtual textures: tiles live in a fixed-size pool (the simulated GPU memory); a page table
+// maps (texture, mip, tile) to a pool slot or -1 when the tile is not resident. Sampling does
+// its own tile addressing and bilinear/trilinear filtering, and falls back to coarser mips
+// when the wanted tile is missing.
+// ---------------------------------------------------------------------------------------
+
+__constant__ float c_srgbLut[256];
+
+__device__ inline int wrapInt(int v, int n) {
+    int r = v % n;
+    return r < 0 ? r + n : r;
+}
+
+__device__ inline float4 lerp4(const float4& a, const float4& b, float t) {
+    return make_float4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
+                       a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
+}
+
+__device__ inline float4 fetchTexel(const unsigned char* tile, int stride, int x, int y, bool srgb) {
+    const uchar4 c = *reinterpret_cast<const uchar4*>(tile + (static_cast<size_t>(y) * stride + x) * 4);
+    if (srgb) return make_float4(c_srgbLut[c.x], c_srgbLut[c.y], c_srgbLut[c.z], c.w * (1.0f / 255.0f));
+    return make_float4(c.x * (1.0f / 255.0f), c.y * (1.0f / 255.0f), c.z * (1.0f / 255.0f), c.w * (1.0f / 255.0f));
+}
+
+// Bilinear sample of one mip level. If the tile is not resident, walks up to coarser mips
+// (the tail of every mip chain is always resident, so this terminates).
+__device__ float4 sampleMipBilinear(const Scene& scene, const VTex& tex, int mip,
+                                    float u, float v, VTStats& stats) {
+    const int T = scene.tileSize, B = scene.border, stride = T + 2 * B;
+    u -= floorf(u);
+    v -= floorf(v);
+
+    int m = mip, slot = -1, lx = 0, ly = 0;
+    float fx = 0.0f, fy = 0.0f;
+    for (;;) {
+        const VTexMip& mi = tex.mips[m];
+        const float x = u * mi.width - 0.5f, y = v * mi.height - 0.5f;
+        const float x0f = floorf(x), y0f = floorf(y);
+        fx = x - x0f;
+        fy = y - y0f;
+        const int x0 = wrapInt(static_cast<int>(x0f), mi.width);
+        const int y0 = wrapInt(static_cast<int>(y0f), mi.height);
+        const int tx = x0 / T, ty = y0 / T;
+        slot = scene.pageTable[tex.pageOffset + mi.firstTile + ty * mi.tilesX + tx];
+        lx = x0 - tx * T + B;   // x0 + 1 stays inside the tile thanks to the 1-texel border
+        ly = y0 - ty * T + B;
+        if (slot >= 0 || m == tex.mipCount - 1) break;
+        ++m;
+    }
+
+    stats.lookups++;
+    if (m > mip) {
+        stats.misses++;
+        stats.fallbackLevels += static_cast<unsigned>(m - mip);
+    }
+    if (slot < 0) return make_float4(0.5f, 0.5f, 0.5f, 1.0f);
+
+    const unsigned char* tile = scene.pool + static_cast<size_t>(slot) * scene.tileBytes;
+    const bool srgb = tex.srgb != 0;
+    const float4 c00 = fetchTexel(tile, stride, lx, ly, srgb);
+    const float4 c10 = fetchTexel(tile, stride, lx + 1, ly, srgb);
+    const float4 c01 = fetchTexel(tile, stride, lx, ly + 1, srgb);
+    const float4 c11 = fetchTexel(tile, stride, lx + 1, ly + 1, srgb);
+    return lerp4(lerp4(c00, c10, fx), lerp4(c01, c11, fx), fy);
+}
+
+// Trilinear sample. `lodTri` is the mip level for a texture with 1 texel per unit of
+// sqrt(uvArea / worldArea); the per-texture size term is added here.
+__device__ Vec3 sampleVT(const Scene& scene, int texId, float u, float v, float lodTri, VTStats& stats) {
+    const VTex& tex = scene.vtex[texId];
+    float lod = lodTri + 0.5f * log2f(static_cast<float>(tex.width) * static_cast<float>(tex.height));
+    lod = fminf(fmaxf(lod, 0.0f), static_cast<float>(tex.mipCount - 1));
+    const int m0 = static_cast<int>(floorf(lod));
+    const float f = lod - static_cast<float>(m0);
+    float4 c = sampleMipBilinear(scene, tex, m0, u, v, stats);
+    if (f > 0.001f && m0 + 1 < tex.mipCount)
+        c = lerp4(c, sampleMipBilinear(scene, tex, m0 + 1, u, v, stats), f);
     return Vec3(c.x, c.y, c.z);
 }
 
+// Ray cone growth added at each bounce: wide for diffuse, narrow for (near-)specular lobes.
+constexpr float kDiffuseConeSpread = 0.3f;
+
 // Evaluates the glTF material at the hit point (textures, normal map), adds emission to
 // `radiance` and samples the next direction. Returns false if the path should terminate.
+// `coneWidth` is the ray cone footprint (world units) at the hit; it selects the texture mip.
 __device__ bool scatterPbr(const Scene& scene, const Ray& ray, const HitRecord& hit,
-                           uint32_t* rng, Vec3& throughput, Vec3& radiance, Ray& next) {
+                           uint32_t* rng, Vec3& throughput, Vec3& radiance, Ray& next,
+                           float coneWidth, VTStats& stats, float& spreadAdd) {
     const Triangle& tri = scene.triangles[hit.triangle];
     const PbrMaterial& mat = scene.materials[tri.material];
     const float b1 = hit.b1, b2 = hit.b2, w0 = 1.0f - b1 - b2;
@@ -334,37 +436,42 @@ __device__ bool scatterPbr(const Scene& scene, const Ray& ray, const HitRecord& 
     Vec3 N = (w0 * tri.n[0] + b1 * tri.n[1] + b2 * tri.n[2]).normalized();
     if (N.dot(hit.normal) < 0.0f) N = -N;
 
+    // Texture LOD from the ray cone: log2(texels covered by the cone footprint on this triangle).
+    const Vec3 e1 = tri.p[1] - tri.p[0], e2 = tri.p[2] - tri.p[0];
+    const float du1 = tri.u[1] - tri.u[0], dv1 = tri.v[1] - tri.v[0];
+    const float du2 = tri.u[2] - tri.u[0], dv2 = tri.v[2] - tri.v[0];
+    const float det = du1 * dv2 - du2 * dv1;
+    const float worldArea = 0.5f * e1.cross(e2).length();
+    const float uvArea = 0.5f * fabsf(det);
+    const float cosIncidence = fmaxf(fabsf(ray.direction.normalized().dot(hit.normal)), 0.05f);
+    const float lodTri = 0.5f * log2f(fmaxf(uvArea, 1.0e-20f) / fmaxf(worldArea, 1.0e-20f))
+                       + log2f(fmaxf(coneWidth, 1.0e-8f) / cosIncidence) + scene.lodBias;
+
     Vec3 base = mat.baseColor;
-    if (mat.baseTex) base = base * sampleRGB(mat.baseTex, u, v);
+    if (mat.baseTex >= 0) base = base * sampleVT(scene, mat.baseTex, u, v, lodTri, stats);
     float metallic = mat.metallic, roughness = mat.roughness;
-    if (mat.metalRoughTex) {
-        Vec3 mr = sampleRGB(mat.metalRoughTex, u, v);
+    if (mat.metalRoughTex >= 0) {
+        Vec3 mr = sampleVT(scene, mat.metalRoughTex, u, v, lodTri, stats);
         roughness *= mr.y;
         metallic *= mr.z;
     }
     Vec3 emissive = mat.emissive;
-    if (mat.emissiveTex) emissive = emissive * sampleRGB(mat.emissiveTex, u, v);
-    float ao = mat.occlusionTex ? sampleRGB(mat.occlusionTex, u, v).x : 1.0f;
+    if (mat.emissiveTex >= 0) emissive = emissive * sampleVT(scene, mat.emissiveTex, u, v, lodTri, stats);
+    float ao = mat.occlusionTex >= 0 ? sampleVT(scene, mat.occlusionTex, u, v, lodTri, stats).x : 1.0f;
 
-    if (mat.normalTex) {
+    if (mat.normalTex >= 0 && fabsf(det) > 1.0e-20f) {
         // Tangent frame from the UV parameterisation of the triangle.
-        Vec3 e1 = tri.p[1] - tri.p[0], e2 = tri.p[2] - tri.p[0];
-        float du1 = tri.u[1] - tri.u[0], dv1 = tri.v[1] - tri.v[0];
-        float du2 = tri.u[2] - tri.u[0], dv2 = tri.v[2] - tri.v[0];
-        float det = du1 * dv2 - du2 * dv1;
-        if (fabsf(det) > 1.0e-20f) {
-            float r = 1.0f / det;
-            Vec3 T = (e1 * dv2 - e2 * dv1) * r;
-            Vec3 dPdv = (e2 * du1 - e1 * du2) * r;
-            T = (T - N * N.dot(T)).normalized();
-            Vec3 B = N.cross(T);
-            // glTF normal maps use +Y = up in the image, i.e. decreasing v.
-            if (B.dot(-dPdv) < 0.0f) B = -B;
-            Vec3 c = sampleRGB(mat.normalTex, u, v);
-            Vec3 nt((c.x * 2.0f - 1.0f) * mat.normalScale, (c.y * 2.0f - 1.0f) * mat.normalScale,
-                    c.z * 2.0f - 1.0f);
-            N = (T * nt.x + B * nt.y + N * nt.z).normalized();
-        }
+        float r = 1.0f / det;
+        Vec3 T = (e1 * dv2 - e2 * dv1) * r;
+        Vec3 dPdv = (e2 * du1 - e1 * du2) * r;
+        T = (T - N * N.dot(T)).normalized();
+        Vec3 B = N.cross(T);
+        // glTF normal maps use +Y = up in the image, i.e. decreasing v.
+        if (B.dot(-dPdv) < 0.0f) B = -B;
+        Vec3 c = sampleVT(scene, mat.normalTex, u, v, lodTri, stats);
+        Vec3 nt((c.x * 2.0f - 1.0f) * mat.normalScale, (c.y * 2.0f - 1.0f) * mat.normalScale,
+                c.z * 2.0f - 1.0f);
+        N = (T * nt.x + B * nt.y + N * nt.z).normalized();
     }
 
     radiance += throughput * emissive;
@@ -377,21 +484,27 @@ __device__ bool scatterPbr(const Scene& scene, const Ray& ray, const HitRecord& 
     if (randomFloat(rng) < metallic) {
         scattered = reflect(dir, N) + roughness * roughness * randomInUnitSphere(rng);
         throughput = throughput * base;
+        spreadAdd = roughness * roughness * kDiffuseConeSpread;
     } else if (randomFloat(rng) < fresnel) {
         scattered = reflect(dir, N) + roughness * roughness * randomInUnitSphere(rng);
+        spreadAdd = roughness * roughness * kDiffuseConeSpread;
     } else {
         scattered = N + randomUnitVector(rng);
         if (scattered.lengthSquared() < 1.0e-12f) scattered = N;
         throughput = throughput * base * ao;
+        spreadAdd = kDiffuseConeSpread;
     }
     if (scattered.dot(hit.normal) <= 0.0f) return false;
     next = Ray(hit.point + 0.001f * hit.normal, scattered);
     return true;
 }
 
-__device__ Vec3 tracePath(Ray ray, const Scene& scene, int maxDepth, uint32_t* rngState) {
+__device__ Vec3 tracePath(Ray ray, const Scene& scene, int maxDepth, uint32_t* rngState, VTStats& stats) {
     Vec3 radiance(0, 0, 0);
     Vec3 throughput(1, 1, 1);
+    // Ray cone: footprint width at the ray origin and its growth per unit distance.
+    float coneWidth = 0.0f;
+    float coneSpread = scene.camera.pixelSpread;
 
     for (int depth = 0; depth < maxDepth; ++depth) {
         HitRecord hit;
@@ -399,11 +512,15 @@ __device__ Vec3 tracePath(Ray ray, const Scene& scene, int maxDepth, uint32_t* r
             radiance += throughput * skyColor(ray);
             break;
         }
+        coneWidth += coneSpread * hit.t * ray.direction.length();
 
         if (hit.materialType == MAT_PBR) {
             Ray next;
-            if (!scatterPbr(scene, ray, hit, rngState, throughput, radiance, next)) break;
+            float spreadAdd = 0.0f;
+            if (!scatterPbr(scene, ray, hit, rngState, throughput, radiance, next,
+                            coneWidth, stats, spreadAdd)) break;
             ray = next;
+            coneSpread += spreadAdd;
         }
         else if (hit.materialType == MAT_DIFFUSE) {
             Vec3 scatterDirection = hit.normal + randomUnitVector(rngState);
@@ -412,6 +529,7 @@ __device__ Vec3 tracePath(Ray ray, const Scene& scene, int maxDepth, uint32_t* r
             }
             ray = Ray(hit.point + 0.001f * hit.normal, scatterDirection);
             throughput = throughput * hit.albedo;
+            coneSpread += kDiffuseConeSpread;
         }
         else if (hit.materialType == MAT_METAL) {
             Vec3 reflected = reflect(ray.direction.normalized(), hit.normal);
@@ -419,6 +537,7 @@ __device__ Vec3 tracePath(Ray ray, const Scene& scene, int maxDepth, uint32_t* r
             if (scattered.dot(hit.normal) <= 0.0f) break;
             ray = Ray(hit.point + 0.001f * hit.normal, scattered);
             throughput = throughput * hit.albedo;
+            coneSpread += hit.fuzz * kDiffuseConeSpread;
         }
         else { // Dielectric / glass: only reachable from sphere materials
             break;
@@ -436,6 +555,7 @@ __device__ Vec3 tracePath(Ray ray, const Scene& scene, int maxDepth, uint32_t* r
     return radiance;
 }
 
+
 __device__ inline float clamp01(float x) {
     return fminf(fmaxf(x, 0.0f), 0.999f);
 }
@@ -452,13 +572,18 @@ __global__ void renderKernel(unsigned char* rgb, int width, int height, int samp
 
     const Camera& cam = scene.camera;
     Vec3 pixelColor(0, 0, 0);
+    VTStats stats{0, 0, 0};
     for (int s = 0; s < samplesPerPixel; ++s) {
         float u = (static_cast<float>(x) + randomFloat(&seed)) / static_cast<float>(width);
         // The output buffer is top-down; invert y to make the sky appear at the top.
         float v = (static_cast<float>(height - 1 - y) + randomFloat(&seed)) / static_cast<float>(height);
         Vec3 direction = cam.lowerLeft + u * cam.horizontal + v * cam.vertical - cam.origin;
-        pixelColor += tracePath(Ray(cam.origin, direction), scene, maxDepth, &seed);
+        pixelColor += tracePath(Ray(cam.origin, direction), scene, maxDepth, &seed, stats);
     }
+
+    atomicAdd(&scene.counters[0], static_cast<unsigned long long>(stats.lookups));
+    atomicAdd(&scene.counters[1], static_cast<unsigned long long>(stats.misses));
+    atomicAdd(&scene.counters[2], static_cast<unsigned long long>(stats.fallbackLevels));
 
     pixelColor = pixelColor / static_cast<float>(samplesPerPixel);
     // Simple gamma-2 correction.
@@ -653,75 +778,151 @@ static void appendNode(const GltfFile& g, int nodeIndex, const Mat4& parent, int
         for (const json& c : node["children"]) appendNode(g, c.get<int>(), world, defaultMaterial, out);
 }
 
-// ---------------------------------------------------------------------------------------
-// Host side: textures
-// ---------------------------------------------------------------------------------------
-
-struct TextureStore {
-    std::map<int, cudaTextureObject_t> objects;   // glTF texture index -> texture object
-    std::vector<cudaArray_t> arrays;
-    double decodeMs = 0.0;
-    double uploadMs = 0.0;
-    size_t bytes = 0;
-};
-
-static cudaTextureObject_t loadTexture(const GltfFile& g, int textureIndex, bool srgb, TextureStore& store) {
-    auto found = store.objects.find(textureIndex);
-    if (found != store.objects.end()) return found->second;
-
-    const int source = g.doc["textures"][textureIndex]["source"].get<int>();
-    const std::string path = g.directory + g.doc["images"][source]["uri"].get<std::string>();
-
-    auto t0 = std::chrono::steady_clock::now();
-    int w = 0, h = 0, channels = 0;
-    unsigned char* pixels = stbi_load(path.c_str(), &w, &h, &channels, 4);
-    if (!pixels) {
-        std::cerr << "Failed to decode " << path << ": " << stbi_failure_reason() << "\n";
-        std::exit(EXIT_FAILURE);
-    }
-    auto t1 = std::chrono::steady_clock::now();
-
-    cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar4>();
-    cudaArray_t array = nullptr;
-    CUDA_CHECK(cudaMallocArray(&array, &desc, w, h));
-    CUDA_CHECK(cudaMemcpy2DToArray(array, 0, 0, pixels, static_cast<size_t>(w) * 4,
-                                   static_cast<size_t>(w) * 4, h, cudaMemcpyHostToDevice));
-    stbi_image_free(pixels);
-
-    cudaResourceDesc res{};
-    res.resType = cudaResourceTypeArray;
-    res.res.array.array = array;
-    cudaTextureDesc td{};
-    td.addressMode[0] = td.addressMode[1] = cudaAddressModeWrap;
-    td.filterMode = cudaFilterModeLinear;
-    td.readMode = cudaReadModeNormalizedFloat;
-    td.normalizedCoords = 1;
-    td.sRGB = srgb ? 1 : 0;   // hardware sRGB -> linear on fetch for color textures
-    cudaTextureObject_t obj = 0;
-    CUDA_CHECK(cudaCreateTextureObject(&obj, &res, &td, nullptr));
-    auto t2 = std::chrono::steady_clock::now();
-
-    store.decodeMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
-    store.uploadMs += std::chrono::duration<double, std::milli>(t2 - t1).count();
-    store.bytes += static_cast<size_t>(w) * h * 4;
-    store.arrays.push_back(array);
-    store.objects[textureIndex] = obj;
-    std::cout << "  texture " << path << " (" << w << "x" << h << ", " << (srgb ? "sRGB" : "linear") << ")\n";
-    return obj;
+static double msSince(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-static std::vector<PbrMaterial> loadMaterials(const GltfFile& g, TextureStore& store) {
+// ---------------------------------------------------------------------------------------
+// Host side: virtual textures (.ttx files, tile pool, page table)
+// ---------------------------------------------------------------------------------------
+
+struct TtxFile {
+    std::string path;
+    TtxHeader header;
+    std::vector<TtxMip> mips;
+    uint32_t pageOffset = 0;   // first page id of this texture in the global page table
+};
+
+struct TextureLibrary {
+    std::string directory;
+    std::vector<TtxFile> files;
+    std::map<std::string, int> byStem;
+    uint64_t totalPages = 0;
+
+    // Returns the virtual texture index for the image `stem` (opens the header only).
+    int get(const std::string& stem) {
+        auto found = byStem.find(stem);
+        if (found != byStem.end()) return found->second;
+
+        TtxFile f;
+        f.path = directory + stem + ".ttx";
+        std::ifstream in(f.path, std::ios::binary);
+        if (!in) {
+            std::cerr << "Missing " << f.path << ". Convert the textures first (tools\\convert_textures.bat).\n";
+            std::exit(EXIT_FAILURE);
+        }
+        in.read(reinterpret_cast<char*>(&f.header), sizeof(TtxHeader));
+        if (!in || std::memcmp(f.header.magic, "TTX1", 4) != 0 || f.header.mipCount > kTtxMaxMips) {
+            std::cerr << f.path << " is not a valid .ttx file\n";
+            std::exit(EXIT_FAILURE);
+        }
+        f.mips.resize(f.header.mipCount);
+        in.read(reinterpret_cast<char*>(f.mips.data()), f.mips.size() * sizeof(TtxMip));
+        if (!files.empty() && (files[0].header.tileSize != f.header.tileSize ||
+                               files[0].header.border != f.header.border)) {
+            std::cerr << "All .ttx files must share the same tile size\n";
+            std::exit(EXIT_FAILURE);
+        }
+        f.pageOffset = static_cast<uint32_t>(totalPages);
+        totalPages += f.header.totalTiles;
+        files.push_back(std::move(f));
+        byStem[stem] = static_cast<int>(files.size()) - 1;
+        return byStem[stem];
+    }
+};
+
+static std::string imageStem(const std::string& uri) {
+    size_t slash = uri.find_last_of("/\\");
+    std::string name = slash == std::string::npos ? uri : uri.substr(slash + 1);
+    size_t dot = name.find_last_of('.');
+    return dot == std::string::npos ? name : name.substr(0, dot);
+}
+
+static int textureRef(const GltfFile& g, int textureIndex, TextureLibrary& lib) {
+    const int source = g.doc["textures"][textureIndex]["source"].get<int>();
+    return lib.get(imageStem(g.doc["images"][source]["uri"].get<std::string>()));
+}
+
+struct PoolInfo {
+    size_t slots = 0;
+    size_t totalTiles = 0;
+    size_t tileBytes = 0;
+    size_t alwaysResident = 0;   // single-tile mips at the tail of every chain
+    size_t randomResident = 0;   // arbitrary other tiles that fit in the remaining budget
+    double fillMs = 0.0;
+};
+
+// Decides which tiles are resident and reads them from disk into `poolData`.
+// Slot assignment: first the single-tile tail mips of every texture (so any lookup can always
+// fall back to something), then a deterministic random subset of the remaining tiles until the
+// budget is exhausted. This stands in for a real streamer (added later) and gives a repeatable,
+// partially resident state to test the fallback path. budgetMiB <= 0 means "everything fits".
+static PoolInfo buildResidency(const TextureLibrary& lib, double budgetMiB,
+                               std::vector<int>& pageTable, std::vector<unsigned char>& poolData) {
+    auto t0 = std::chrono::steady_clock::now();
+    PoolInfo info;
+    info.tileBytes = lib.files[0].header.tileBytes;
+    info.totalTiles = static_cast<size_t>(lib.totalPages);
+    info.slots = budgetMiB > 0.0 ? static_cast<size_t>(budgetMiB * 1024.0 * 1024.0 / info.tileBytes)
+                                 : info.totalTiles;
+    info.slots = std::min(info.slots, info.totalTiles);
+
+    struct PageRef { int file, mip, tile; };
+    std::vector<PageRef> mandatory, optional;
+    for (size_t fi = 0; fi < lib.files.size(); ++fi)
+        for (size_t mi = 0; mi < lib.files[fi].mips.size(); ++mi) {
+            const TtxMip& m = lib.files[fi].mips[mi];
+            const int count = static_cast<int>(m.tilesX * m.tilesY);
+            for (int t = 0; t < count; ++t)
+                (count == 1 ? mandatory : optional).push_back({static_cast<int>(fi), static_cast<int>(mi), t});
+        }
+    if (info.slots < mandatory.size()) {
+        std::cerr << "Texture budget too small: need at least "
+                  << (mandatory.size() * info.tileBytes) / (1024.0 * 1024.0) << " MiB for the always-resident mips\n";
+        std::exit(EXIT_FAILURE);
+    }
+    std::mt19937 rng(12345);
+    std::shuffle(optional.begin(), optional.end(), rng);
+
+    std::vector<PageRef> assigned = mandatory;
+    const size_t extra = std::min(optional.size(), info.slots - mandatory.size());
+    assigned.insert(assigned.end(), optional.begin(), optional.begin() + extra);
+    info.alwaysResident = mandatory.size();
+    info.randomResident = extra;
+
+    pageTable.assign(static_cast<size_t>(lib.totalPages), -1);
+    poolData.assign(info.slots * info.tileBytes, 0);
+    std::vector<std::ifstream> streams;
+    for (const TtxFile& f : lib.files) streams.emplace_back(f.path, std::ios::binary);
+    for (size_t slot = 0; slot < assigned.size(); ++slot) {
+        const PageRef& r = assigned[slot];
+        const TtxFile& f = lib.files[r.file];
+        const uint64_t local = f.mips[r.mip].firstTile + static_cast<uint64_t>(r.tile);
+        streams[r.file].seekg(static_cast<std::streamoff>(f.header.dataOffset + local * f.header.tileBytes));
+        streams[r.file].read(reinterpret_cast<char*>(&poolData[slot * info.tileBytes]), info.tileBytes);
+        pageTable[f.pageOffset + local] = static_cast<int>(slot);
+    }
+    info.fillMs = msSince(t0);
+    return info;
+}
+
+static std::vector<PbrMaterial> loadMaterials(const GltfFile& g, TextureLibrary& lib) {
     std::vector<PbrMaterial> out;
     auto texIndex = [](const json& j, const char* key) -> int {
         return j.contains(key) ? j[key]["index"].get<int>() : -1;
     };
+    auto newMaterial = [] {
+        PbrMaterial pm{};
+        pm.baseColor = Vec3(1, 1, 1);
+        pm.metallic = 1.0f;
+        pm.roughness = 1.0f;
+        pm.normalScale = 1.0f;
+        pm.baseTex = pm.metalRoughTex = pm.emissiveTex = pm.occlusionTex = pm.normalTex = -1;
+        return pm;
+    };
     if (g.doc.contains("materials")) {
         for (const json& m : g.doc["materials"]) {
-            PbrMaterial pm{};
-            pm.baseColor = Vec3(1, 1, 1);
-            pm.metallic = 1.0f;
-            pm.roughness = 1.0f;
-            pm.normalScale = 1.0f;
+            PbrMaterial pm = newMaterial();
             int baseTex = -1, mrTex = -1;
             if (m.contains("pbrMetallicRoughness")) {
                 const json& p = m["pbrMetallicRoughness"];
@@ -738,23 +939,22 @@ static std::vector<PbrMaterial> loadMaterials(const GltfFile& g, TextureStore& s
             const int emTex = texIndex(m, "emissiveTexture");
             const int aoTex = texIndex(m, "occlusionTexture");
             const int nmTex = texIndex(m, "normalTexture");
-            if (baseTex >= 0) pm.baseTex = loadTexture(g, baseTex, true, store);
-            if (mrTex >= 0) pm.metalRoughTex = loadTexture(g, mrTex, false, store);
-            if (emTex >= 0) pm.emissiveTex = loadTexture(g, emTex, true, store);
-            if (aoTex >= 0) pm.occlusionTex = loadTexture(g, aoTex, false, store);
-            if (nmTex >= 0) pm.normalTex = loadTexture(g, nmTex, false, store);
+            if (baseTex >= 0) pm.baseTex = textureRef(g, baseTex, lib);
+            if (mrTex >= 0) pm.metalRoughTex = textureRef(g, mrTex, lib);
+            if (emTex >= 0) pm.emissiveTex = textureRef(g, emTex, lib);
+            if (aoTex >= 0) pm.occlusionTex = textureRef(g, aoTex, lib);
+            if (nmTex >= 0) pm.normalTex = textureRef(g, nmTex, lib);
             out.push_back(pm);
         }
     }
-    // Fallback material for primitives without one (glTF default: white, fully metallic/rough).
-    PbrMaterial def{};
+    // Fallback material for primitives without one.
+    PbrMaterial def = newMaterial();
     def.baseColor = Vec3(0.8f, 0.8f, 0.8f);
     def.metallic = 0.0f;
-    def.roughness = 1.0f;
-    def.normalScale = 1.0f;
     out.push_back(def);
     return out;
 }
+
 
 // ---------------------------------------------------------------------------------------
 // Host side: BVH (median split on the longest centroid axis)
@@ -894,10 +1094,6 @@ static bool savePPM(const std::string& filename, const std::vector<unsigned char
     return static_cast<bool>(out);
 }
 
-static double msSince(std::chrono::steady_clock::time_point t) {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
-}
-
 int main(int argc, char** argv) {
     int width = 800;
     int height = 450;
@@ -905,17 +1101,37 @@ int main(int argc, char** argv) {
     std::string outputBase = "gpu_path_tracer";
     std::string modelPath = "DamagedHelmet.gltf";
 
-    if (argc > 1) width = std::atoi(argv[1]);
-    if (argc > 2) height = std::atoi(argv[2]);
-    if (argc > 3) samplesPerPixel = std::atoi(argv[3]);
-    if (argc > 4) outputBase = argv[4];
-    if (argc > 5) modelPath = argv[5];
-    Vec3 viewDir(0.35f, 0.15f, 1.0f);   // direction from the model towards the camera
-    if (argc > 8) viewDir = Vec3(static_cast<float>(std::atof(argv[6])), static_cast<float>(std::atof(argv[7])),
-                                 static_cast<float>(std::atof(argv[8])));
+    // Texture streaming simulation options.
+    double texBudgetMiB = 32.0;          // size of the tile pool (simulated GPU memory); 0 = unlimited
+    float lodBias = 0.0f;
+    std::string tiledDir = "tiled/";
 
-    if (width < 1 || height < 1 || samplesPerPixel < 1 || width > 16384 || height > 16384) {
-        std::cerr << "Usage: " << argv[0] << " [width] [height] [samples_per_pixel] [output_base] [model.gltf]\n";
+    std::vector<std::string> args;
+    bool badOption = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--tex-budget-mb" && i + 1 < argc) texBudgetMiB = std::atof(argv[++i]);
+        else if (a == "--tex-lod-bias" && i + 1 < argc) lodBias = static_cast<float>(std::atof(argv[++i]));
+        else if (a == "--tiled-dir" && i + 1 < argc) {
+            tiledDir = argv[++i];
+            if (tiledDir.back() != '/' && tiledDir.back() != '\\') tiledDir += '/';
+        }
+        else if (a.rfind("--", 0) == 0) badOption = true;
+        else args.push_back(a);
+    }
+    if (args.size() > 0) width = std::atoi(args[0].c_str());
+    if (args.size() > 1) height = std::atoi(args[1].c_str());
+    if (args.size() > 2) samplesPerPixel = std::atoi(args[2].c_str());
+    if (args.size() > 3) outputBase = args[3];
+    if (args.size() > 4) modelPath = args[4];
+    Vec3 viewDir(0.35f, 0.15f, 1.0f);   // direction from the model towards the camera
+    if (args.size() > 7) viewDir = Vec3(static_cast<float>(std::atof(args[5].c_str())),
+                                        static_cast<float>(std::atof(args[6].c_str())),
+                                        static_cast<float>(std::atof(args[7].c_str())));
+
+    if (badOption || width < 1 || height < 1 || samplesPerPixel < 1 || width > 16384 || height > 16384) {
+        std::cerr << "Usage: " << argv[0] << " [width] [height] [samples_per_pixel] [output_base] [model.gltf] [view_x view_y view_z]\n"
+                  << "       [--tex-budget-mb N] [--tex-lod-bias F] [--tiled-dir DIR]\n";
         return EXIT_FAILURE;
     }
     const int maxDepth = 10;
@@ -937,7 +1153,8 @@ int main(int argc, char** argv) {
     auto tLoad = std::chrono::steady_clock::now();
     GltfFile gltf = loadGltfFile(modelPath);
 
-    TextureStore textures;
+    TextureLibrary textures;
+    textures.directory = tiledDir;
     std::vector<PbrMaterial> materials = loadMaterials(gltf, textures);
     const int defaultMaterial = static_cast<int>(materials.size()) - 1;
 
@@ -982,9 +1199,43 @@ int main(int argc, char** argv) {
     cam.horizontal = right * (2.0f * halfW);
     cam.vertical = up * (2.0f * halfH);
     cam.lowerLeft = cam.origin + forward - cam.horizontal * 0.5f - cam.vertical * 0.5f;
+    cam.pixelSpread = 2.0f * halfH / static_cast<float>(height);
 
     std::cout << "Triangles: " << triangles.size() << ", BVH nodes: " << nodes.size()
-              << ", materials: " << materials.size() << ", textures: " << textures.objects.size() << "\n";
+              << ", materials: " << materials.size() << ", textures: " << textures.files.size() << "\n";
+
+    // ---- 3b. Texture residency: tile pool (simulated GPU memory) + page table ---------
+    std::vector<int> pageTable;
+    std::vector<unsigned char> poolData;
+    const PoolInfo pool = buildResidency(textures, texBudgetMiB, pageTable, poolData);
+    const double virtualMiB = static_cast<double>(pool.totalTiles) * pool.tileBytes / (1024.0 * 1024.0);
+    const double poolMiB = static_cast<double>(pool.slots) * pool.tileBytes / (1024.0 * 1024.0);
+    std::cout << "Texture pool: " << poolMiB << " MiB (" << pool.slots << " tiles) for " << virtualMiB
+              << " MiB of virtual textures (" << pool.totalTiles << " tiles, "
+              << 100.0 * pool.slots / pool.totalTiles << "% resident: " << pool.alwaysResident
+              << " always-resident tail tiles + " << pool.randomResident << " others)\n";
+
+    std::vector<VTex> vtexHost(textures.files.size());
+    for (size_t i = 0; i < textures.files.size(); ++i) {
+        const TtxFile& f = textures.files[i];
+        VTex& d = vtexHost[i];
+        d.width = static_cast<int>(f.header.width);
+        d.height = static_cast<int>(f.header.height);
+        d.mipCount = static_cast<int>(f.header.mipCount);
+        d.srgb = static_cast<int>(f.header.srgb);
+        d.pageOffset = static_cast<int>(f.pageOffset);
+        for (size_t m = 0; m < f.mips.size(); ++m)
+            d.mips[m] = { static_cast<int>(f.mips[m].width), static_cast<int>(f.mips[m].height),
+                          static_cast<int>(f.mips[m].tilesX), static_cast<int>(f.mips[m].firstTile) };
+    }
+    {
+        float lut[256];
+        for (int i = 0; i < 256; ++i) {
+            const float c = i / 255.0f;
+            lut[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+        CUDA_CHECK(cudaMemcpyToSymbol(c_srgbLut, lut, sizeof(lut)));
+    }
 
     // ---- 4. Upload ------------------------------------------------------------------
     auto tUpload = std::chrono::steady_clock::now();
@@ -993,6 +1244,10 @@ int main(int argc, char** argv) {
     Triangle* deviceTriangles = nullptr;
     PbrMaterial* deviceMaterials = nullptr;
     unsigned char* devicePixels = nullptr;
+    VTex* deviceVTex = nullptr;
+    int* devicePageTable = nullptr;
+    unsigned char* devicePool = nullptr;
+    unsigned long long* deviceCounters = nullptr;
     const size_t pixelBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
     std::vector<unsigned char> pixels(pixelBytes);
 
@@ -1005,7 +1260,15 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&deviceMaterials, materials.size() * sizeof(PbrMaterial)));
     CUDA_CHECK(cudaMemcpy(deviceMaterials, materials.data(), materials.size() * sizeof(PbrMaterial), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMalloc(&devicePixels, pixelBytes));
-    const double uploadMs = msSince(tUpload) + textures.uploadMs;
+    CUDA_CHECK(cudaMalloc(&deviceVTex, vtexHost.size() * sizeof(VTex)));
+    CUDA_CHECK(cudaMemcpy(deviceVTex, vtexHost.data(), vtexHost.size() * sizeof(VTex), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMalloc(&devicePageTable, pageTable.size() * sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(devicePageTable, pageTable.data(), pageTable.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMalloc(&devicePool, poolData.size()));
+    CUDA_CHECK(cudaMemcpy(devicePool, poolData.data(), poolData.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMalloc(&deviceCounters, 3 * sizeof(unsigned long long)));
+    CUDA_CHECK(cudaMemset(deviceCounters, 0, 3 * sizeof(unsigned long long)));
+    const double uploadMs = msSince(tUpload);
 
     Scene scene{};
     scene.camera = cam;
@@ -1015,6 +1278,14 @@ int main(int argc, char** argv) {
     scene.nodeCount = static_cast<int>(nodes.size());
     scene.triangles = deviceTriangles;
     scene.materials = deviceMaterials;
+    scene.vtex = deviceVTex;
+    scene.pageTable = devicePageTable;
+    scene.pool = devicePool;
+    scene.tileSize = static_cast<int>(textures.files[0].header.tileSize);
+    scene.border = static_cast<int>(textures.files[0].header.border);
+    scene.tileBytes = static_cast<int>(pool.tileBytes);
+    scene.lodBias = lodBias;
+    scene.counters = deviceCounters;
 
     // ---- 5. Render ------------------------------------------------------------------
     std::cout << "Rendering " << width << "x" << height
@@ -1035,6 +1306,8 @@ int main(int argc, char** argv) {
     float gpuMilliseconds = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&gpuMilliseconds, start, stop));
     CUDA_CHECK(cudaMemcpy(pixels.data(), devicePixels, pixelBytes, cudaMemcpyDeviceToHost));
+    unsigned long long counters[3] = {0, 0, 0};
+    CUDA_CHECK(cudaMemcpy(counters, deviceCounters, sizeof(counters), cudaMemcpyDeviceToHost));
 
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
@@ -1043,8 +1316,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaFree(deviceNodes));
     CUDA_CHECK(cudaFree(deviceTriangles));
     CUDA_CHECK(cudaFree(deviceMaterials));
-    for (auto& kv : textures.objects) CUDA_CHECK(cudaDestroyTextureObject(kv.second));
-    for (cudaArray_t a : textures.arrays) CUDA_CHECK(cudaFreeArray(a));
+    CUDA_CHECK(cudaFree(deviceVTex));
+    CUDA_CHECK(cudaFree(devicePageTable));
+    CUDA_CHECK(cudaFree(devicePool));
+    CUDA_CHECK(cudaFree(deviceCounters));
 
     // ---- 6. Save --------------------------------------------------------------------
     const std::string bmpName = outputBase + ".bmp";
@@ -1063,9 +1338,11 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
-    std::cout << "Timing (ms): load+decode " << loadMs << " (texture decode " << textures.decodeMs
-              << "), BVH " << bvhMs << ", upload " << uploadMs << ", render " << gpuMilliseconds << "\n";
-    std::cout << "Texture memory: " << textures.bytes / (1024.0 * 1024.0) << " MiB\n";
+    std::cout << "Timing (ms): load " << loadMs << ", tile fill " << pool.fillMs
+              << ", BVH " << bvhMs << ", upload " << uploadMs << ", render " << gpuMilliseconds << "\n";
+    std::cout << "Texture tile lookups: " << counters[0] << ", missing at wanted mip: " << counters[1]
+              << " (" << (counters[0] ? 100.0 * counters[1] / counters[0] : 0.0) << "%), average fallback "
+              << (counters[1] ? static_cast<double>(counters[2]) / counters[1] : 0.0) << " mip levels\n";
     std::cout << "Saved: " << bmpName << ", " << ppmName << ", " << pngName << "\n";
     return EXIT_SUCCESS;
 }

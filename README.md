@@ -18,31 +18,59 @@ Open the **x64 Native Tools Command Prompt for Visual Studio** (or a terminal wh
 nvcc -O3 -std=c++17 -arch=sm_120 gpu_path_tracer.cu -o gpu_path_tracer.exe
 ```
 
+## Textures: tiled files and the simulated GPU pool
+
+Textures are no longer decoded from JPG at render time. They are converted offline into tiled,
+mip-mapped `.ttx` files (128x128 tiles with a 1-texel wrapped border, layout in `ttx_format.h`):
+
+```bat
+toolsuild_tools.bat
+tools\convert_textures.bat
+```
+
+The renderer reads `tiled/<image name>.ttx` and treats them as virtual textures:
+
+- **Tile pool** = the simulated GPU memory. A fixed-size device buffer of tile slots, sized by
+  `--tex-budget-mb` (default 32 MiB; the helmet's textures total 112 MiB; `0` = everything fits).
+- **Page table** maps (texture, mip, tile) to a pool slot or -1 (not resident).
+- **Sampling** is done in the kernel (no hardware textures): own tile addressing, bilinear/trilinear
+  filtering, sRGB decode per texel.
+- **Mip selection** uses a ray cone (pixel spread, grown at every bounce), so distant/indirect hits use coarse mips.
+- **Fallback**: if the wanted tile is missing, the sampler walks up to coarser mips. The single-tile tail of every
+  mip chain is always resident, so a lookup always succeeds.
+- Residency is currently a fixed state: tail tiles plus a deterministic random subset up to the budget.
+  Demand-driven loading (miss requests, LRU eviction, async tile reads) is the next step.
+
 ## Run
 
-Default (800 x 450, 32 samples per pixel, `DamagedHelmet.gltf`):
+Default (800 x 450, 32 samples per pixel, `DamagedHelmet.gltf`, 32 MiB texture pool):
 
 ```bat
 gpu_path_tracer.exe
 ```
 
-Arguments: width, height, samples per pixel, output base name, glTF path, and an optional view direction (three numbers, from the model towards the camera):
+Arguments: width, height, samples per pixel, output base name, glTF path, optional view direction (three numbers,
+from the model towards the camera), then options:
 
 ```bat
-gpu_path_tracer.exe 1280 720 64 my_render DamagedHelmet.gltf 0.35 0.15 1
+gpu_path_tracer.exe 1280 720 64 my_render DamagedHelmet.gltf 0.35 0.15 1 --tex-budget-mb 8
 ```
 
-The program writes `<base>.png`, `.bmp` and `.ppm` into the current directory and prints per-stage timings (load/decode, BVH, upload, render).
+| Option | Meaning |
+|---|---|
+| `--tex-budget-mb N` | Tile pool size in MiB (0 = unlimited, full residency = reference render) |
+| `--tex-lod-bias F` | Added to the selected mip level |
+| `--tiled-dir DIR` | Directory with the `.ttx` files (default `tiled/`) |
 
-## What the code demonstrates
+The program writes `<base>.png`, `.bmp` and `.ppm` and prints load/tile-fill/BVH/upload/render timings plus
+tile lookup and miss statistics.
 
-Offline-style asset pipeline:
+## Pipeline
 
-1. Parse a `.gltf` (self-contained mini JSON reader in `third_party/mini_json.h`) and read the `.bin` buffers
-2. Flatten the node hierarchy (TRS / matrix) into world-space triangles
-3. Decode textures with `stb_image` and upload them as CUDA texture objects (hardware sRGB for base color / emissive)
-4. Build a BVH on the host and traverse it on the GPU
-5. Path trace with a glTF metallic-roughness material: base color, metal/roughness, emissive, AO and normal maps
-6. Auto-frame the camera on the model bounds and save PNG/BMP/PPM
+1. Parse a `.gltf` (`third_party/mini_json.h`), read the `.bin` buffers, flatten the node hierarchy into world-space triangles
+2. Open the `.ttx` headers, build the page table and fill the tile pool
+3. Build a BVH on the host, traverse it on the GPU
+4. Path trace with a glTF metallic-roughness material (base color, metal/roughness, emissive, AO, normal map)
+5. Auto-frame the camera on the model bounds and save PNG/BMP/PPM
 
-Still a learning renderer: no denoiser, only a sky light plus emissive surfaces, and all textures are uploaded up front. That keeps it a small base for tile-based texture caching and missing-texture request queues later.
+Still a learning renderer: no denoiser, only a sky light plus emissive surfaces.
