@@ -41,8 +41,16 @@ The renderer reads `tiled/<image name>.ttx` and treats them as virtual textures:
 - **Miss feedback**: every lookup counts the tile it wanted (hit or miss) in a per-page device counter. After the
   render the host prints the working set per mip, how much of it is not resident, and the hottest missing tiles,
   i.e. exactly what a loader would fetch first.
-- Residency is currently a fixed state: tail tiles plus a deterministic random subset up to the budget.
-  Loading the requested tiles, LRU eviction and multi-pass accumulation are the next steps.
+- **Streaming**: the render is split into passes (`--passes`). Between passes the CPU (`TileStreamer`) reads the
+  tiles the kernel wanted but did not find from the `.ttx` files, most-used first, up to `--tex-load-tiles` per
+  pass (the simulated disk/PCIe budget), copies them into free pool slots, evicts least-recently-used tiles when
+  the pool is full (tiles used in the current pass and the always-resident tail are never evicted) and uploads
+  the new page table. The kernel never touches the disk.
+- **Accumulation**: pass results are summed on the GPU, so samples taken while tiles were still missing stay in
+  the average. `--discard-passes K` leaves the first K passes out of the final image, and `--compare` renders the
+  same passes with every tile resident and prints the PSNR (accumulated, per pass, with and without discarding).
+- The initial residency is the always-resident tail plus a deterministic random subset up to the budget
+  (`--tex-initial random`, default) or the tail only (`--tex-initial tail`).
 
 ## Run
 
@@ -64,6 +72,17 @@ gpu_path_tracer.exe 1280 720 64 my_render DamagedHelmet.gltf 0.35 0.15 1 --tex-b
 | `--tex-budget-mb N` | Tile pool size in MiB (0 = unlimited, full residency = reference render) |
 | `--tex-lod-bias F` | Added to the selected mip level |
 | `--tiled-dir DIR` | Directory with the `.ttx` files (default `tiled/`) |
+| `--passes N` | Split the samples into N passes (default 1) |
+| `--tex-load-tiles N` | Tiles the streamer may load between passes (0 = streaming off, default) |
+| `--tex-initial random\|tail` | Initial residency: random fill (default) or only the always-resident tail |
+| `--discard-passes K` | Leave the first K passes out of the final image |
+| `--compare` | Also render with full residency and print PSNR per pass |
+
+Example, tiles streamed in over 8 passes, compared against full residency:
+
+```bat
+gpu_path_tracer.exe 800 450 64 stream --passes 8 --tex-initial tail --tex-load-tiles 64 --compare --discard-passes 2
+```
 
 The program writes `<base>.png`, `.bmp` and `.ppm` and prints load/tile-fill/BVH/upload/render timings plus
 tile lookup and miss statistics.

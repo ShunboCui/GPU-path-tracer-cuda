@@ -1,0 +1,1 @@
+gpu_path_tracer.exe 800 450 64 stream --passes 8 --tex-load-tiles 64

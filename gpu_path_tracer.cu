@@ -575,20 +575,32 @@ __device__ inline float clamp01(float x) {
     return fminf(fmaxf(x, 0.0f), 0.999f);
 }
 
-__global__ void renderKernel(unsigned char* rgb, int width, int height, int samplesPerPixel,
-                             int maxDepth, Scene scene) {
+__device__ inline uint32_t hashU32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+// One pass = `samplesPerPass` samples per pixel. The per-pass radiance sum is written to
+// `passSum` (RGB floats, not averaged); the host accumulates passes so that texture residency
+// can change between passes. The seed depends on the pass index so passes are independent.
+__global__ void renderKernel(float* passSum, int width, int height, int samplesPerPass,
+                             int maxDepth, int passIndex, Scene scene) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
 
     int pixelIndex = y * width + x;
-    uint32_t seed = static_cast<uint32_t>(pixelIndex) * 747796405u + 2891336453u;
+    uint32_t seed = hashU32(static_cast<uint32_t>(pixelIndex) * 9781u + static_cast<uint32_t>(passIndex) * 6271u + 1u);
     if (seed == 0) seed = 1u;
 
     const Camera& cam = scene.camera;
     Vec3 pixelColor(0, 0, 0);
     VTStats stats{0, 0, 0};
-    for (int s = 0; s < samplesPerPixel; ++s) {
+    for (int s = 0; s < samplesPerPass; ++s) {
         float u = (static_cast<float>(x) + randomFloat(&seed)) / static_cast<float>(width);
         // The output buffer is top-down; invert y to make the sky appear at the top.
         float v = (static_cast<float>(height - 1 - y) + randomFloat(&seed)) / static_cast<float>(height);
@@ -600,15 +612,14 @@ __global__ void renderKernel(unsigned char* rgb, int width, int height, int samp
     atomicAdd(&scene.counters[1], static_cast<unsigned long long>(stats.misses));
     atomicAdd(&scene.counters[2], static_cast<unsigned long long>(stats.fallbackLevels));
 
-    pixelColor = pixelColor / static_cast<float>(samplesPerPixel);
-    // Simple gamma-2 correction.
-    float r = sqrtf(fmaxf(pixelColor.x, 0.0f));
-    float g = sqrtf(fmaxf(pixelColor.y, 0.0f));
-    float b = sqrtf(fmaxf(pixelColor.z, 0.0f));
+    passSum[3 * pixelIndex + 0] = pixelColor.x;
+    passSum[3 * pixelIndex + 1] = pixelColor.y;
+    passSum[3 * pixelIndex + 2] = pixelColor.z;
+}
 
-    rgb[3 * pixelIndex + 0] = static_cast<unsigned char>(256.0f * clamp01(r));
-    rgb[3 * pixelIndex + 1] = static_cast<unsigned char>(256.0f * clamp01(g));
-    rgb[3 * pixelIndex + 2] = static_cast<unsigned char>(256.0f * clamp01(b));
+__global__ void addKernel(float* dst, const float* src, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
 }
 
 // ---------------------------------------------------------------------------------------
@@ -870,10 +881,11 @@ struct PoolInfo {
 // Decides which tiles are resident and reads them from disk into `poolData`.
 // Slot assignment: first the single-tile tail mips of every texture (so any lookup can always
 // fall back to something), then a deterministic random subset of the remaining tiles until the
-// budget is exhausted. This stands in for a real streamer (added later) and gives a repeatable,
-// partially resident state to test the fallback path. budgetMiB <= 0 means "everything fits".
-static PoolInfo buildResidency(const TextureLibrary& lib, double budgetMiB,
-                               std::vector<int>& pageTable, std::vector<unsigned char>& poolData) {
+// budget is exhausted (tailOnly: skip the random part and start with just the tail). This is the
+// initial state; the TileStreamer changes it between passes. budgetMiB <= 0 means "everything fits".
+static PoolInfo buildResidency(const TextureLibrary& lib, double budgetMiB, bool tailOnly,
+                               std::vector<int>& pageTable, std::vector<unsigned char>& poolData,
+                               std::vector<int>& slotOwner, std::vector<char>& pinned) {
     auto t0 = std::chrono::steady_clock::now();
     PoolInfo info;
     info.tileBytes = lib.files[0].header.tileBytes;
@@ -900,13 +912,15 @@ static PoolInfo buildResidency(const TextureLibrary& lib, double budgetMiB,
     std::shuffle(optional.begin(), optional.end(), rng);
 
     std::vector<PageRef> assigned = mandatory;
-    const size_t extra = std::min(optional.size(), info.slots - mandatory.size());
+    const size_t extra = tailOnly ? 0 : std::min(optional.size(), info.slots - mandatory.size());
     assigned.insert(assigned.end(), optional.begin(), optional.begin() + extra);
     info.alwaysResident = mandatory.size();
     info.randomResident = extra;
 
     pageTable.assign(static_cast<size_t>(lib.totalPages), -1);
     poolData.assign(info.slots * info.tileBytes, 0);
+    slotOwner.assign(info.slots, -1);
+    pinned.assign(static_cast<size_t>(lib.totalPages), 0);
     std::vector<std::ifstream> streams;
     for (const TtxFile& f : lib.files) streams.emplace_back(f.path, std::ios::binary);
     for (size_t slot = 0; slot < assigned.size(); ++slot) {
@@ -915,11 +929,119 @@ static PoolInfo buildResidency(const TextureLibrary& lib, double budgetMiB,
         const uint64_t local = f.mips[r.mip].firstTile + static_cast<uint64_t>(r.tile);
         streams[r.file].seekg(static_cast<std::streamoff>(f.header.dataOffset + local * f.header.tileBytes));
         streams[r.file].read(reinterpret_cast<char*>(&poolData[slot * info.tileBytes]), info.tileBytes);
-        pageTable[f.pageOffset + local] = static_cast<int>(slot);
+        const size_t page = f.pageOffset + local;
+        pageTable[page] = static_cast<int>(slot);
+        slotOwner[slot] = static_cast<int>(page);
+        if (slot < mandatory.size()) pinned[page] = 1;
     }
     info.fillMs = msSince(t0);
     return info;
 }
+
+// ---------------------------------------------------------------------------------------
+// Tile streamer (CPU side): between passes it looks at which tiles the kernel wanted, reads the
+// missing ones from disk, copies them into the pool and updates the page table. The kernel
+// never touches the disk; it only reports what it needed.
+// ---------------------------------------------------------------------------------------
+
+struct StreamStats {
+    size_t missing = 0;   // tiles wanted this pass that were not resident
+    size_t loaded = 0;
+    size_t evicted = 0;
+    size_t blocked = 0;   // wanted tiles that could not get a slot (pool full of tiles used this pass)
+    double mib = 0.0;
+    double ms = 0.0;
+};
+
+struct TileStreamer {
+    const TextureLibrary* lib = nullptr;
+    std::vector<int>* pageTable = nullptr;   // host copy, uploaded after every update
+    std::vector<int> slotOwner;              // page id per pool slot, -1 = free
+    std::vector<char> pinned;                // per page: never evicted (always-resident tail)
+    std::vector<unsigned> lastUsed;          // per slot: last pass that used it, plus one (0 = never)
+    std::vector<int> pageFile;               // page id -> texture file index
+    std::vector<std::ifstream> files;
+    std::vector<unsigned char> staging;
+    unsigned char* devicePool = nullptr;
+    int* devicePageTable = nullptr;
+    size_t tileBytes = 0;
+
+    void init(const TextureLibrary& l, std::vector<int>& table, std::vector<int> owners, std::vector<char> pins,
+              unsigned char* dPool, int* dTable, size_t bytes) {
+        lib = &l;
+        pageTable = &table;
+        slotOwner = std::move(owners);
+        pinned = std::move(pins);
+        lastUsed.assign(slotOwner.size(), 0);
+        devicePool = dPool;
+        devicePageTable = dTable;
+        tileBytes = bytes;
+        staging.resize(bytes);
+        pageFile.assign(static_cast<size_t>(l.totalPages), 0);
+        for (size_t fi = 0; fi < l.files.size(); ++fi) {
+            for (uint64_t p = 0; p < l.files[fi].header.totalTiles; ++p) pageFile[l.files[fi].pageOffset + p] = static_cast<int>(fi);
+            files.emplace_back(l.files[fi].path, std::ios::binary);
+        }
+    }
+
+    // `pageUse`: per page, how often this pass wanted it. `maxLoads` caps tiles loaded per call
+    // (the simulated disk/PCIe budget); 0 disables streaming (residency stays as it is).
+    StreamStats update(const std::vector<unsigned int>& pageUse, unsigned pass, size_t maxLoads) {
+        StreamStats s;
+        std::vector<int>& pt = *pageTable;
+        const unsigned stamp = pass + 1;
+
+        for (size_t p = 0; p < pt.size(); ++p)
+            if (pageUse[p] && pt[p] >= 0) lastUsed[pt[p]] = stamp;
+
+        std::vector<std::pair<unsigned int, int>> missing;   // (lookups, page)
+        for (size_t p = 0; p < pt.size(); ++p)
+            if (pageUse[p] && pt[p] < 0) missing.push_back({pageUse[p], static_cast<int>(p)});
+        s.missing = missing.size();
+        if (maxLoads == 0 || missing.empty()) return s;
+        std::sort(missing.begin(), missing.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+        // Free slots first, then least recently used tiles that this pass did not need.
+        std::vector<int> freeSlots, victims;
+        for (size_t slot = 0; slot < slotOwner.size(); ++slot) {
+            if (slotOwner[slot] < 0) freeSlots.push_back(static_cast<int>(slot));
+            else if (!pinned[slotOwner[slot]] && lastUsed[slot] != stamp) victims.push_back(static_cast<int>(slot));
+        }
+        std::stable_sort(victims.begin(), victims.end(), [this](int a, int b) { return lastUsed[a] < lastUsed[b]; });
+        size_t nextFree = 0, nextVictim = 0;
+
+        auto t0 = std::chrono::steady_clock::now();
+        const size_t count = std::min(maxLoads, missing.size());
+        for (size_t i = 0; i < count; ++i) {
+            const int page = missing[i].second;
+            int slot;
+            if (nextFree < freeSlots.size()) {
+                slot = freeSlots[nextFree++];
+            } else if (nextVictim < victims.size()) {
+                slot = victims[nextVictim++];
+                pt[slotOwner[slot]] = -1;
+                ++s.evicted;
+            } else {
+                s.blocked = count - i;
+                break;
+            }
+            const int fi = pageFile[page];
+            const uint64_t local = static_cast<uint64_t>(page) - lib->files[fi].pageOffset;
+            files[fi].seekg(static_cast<std::streamoff>(lib->files[fi].header.dataOffset + local * tileBytes));
+            files[fi].read(reinterpret_cast<char*>(staging.data()), tileBytes);
+            CUDA_CHECK(cudaMemcpy(devicePool + static_cast<size_t>(slot) * tileBytes, staging.data(), tileBytes,
+                                  cudaMemcpyHostToDevice));
+            slotOwner[slot] = page;
+            pt[page] = slot;
+            lastUsed[slot] = stamp;
+            ++s.loaded;
+        }
+        CUDA_CHECK(cudaMemcpy(devicePageTable, pt.data(), pt.size() * sizeof(int), cudaMemcpyHostToDevice));
+        s.mib = static_cast<double>(s.loaded) * tileBytes / (1024.0 * 1024.0);
+        s.ms = msSince(t0);
+        return s;
+    }
+};
 
 // Host side of the miss feedback: turns the per-page use counters written by the kernel into a
 // working-set report and the ordered list of tiles a loader would have to fetch.
@@ -1165,6 +1287,27 @@ static bool savePPM(const std::string& filename, const std::vector<unsigned char
     return static_cast<bool>(out);
 }
 
+// Converts an accumulated radiance sum (RGB floats, `count` samples per pixel) into the 8-bit
+// image the viewer sees: average, gamma 2, clamp. Same math as the old single-pass kernel.
+static std::vector<unsigned char> toDisplay(const std::vector<float>& sum, double count) {
+    std::vector<unsigned char> out(sum.size());
+    for (size_t i = 0; i < sum.size(); ++i) {
+        const float v = std::sqrt(std::max(static_cast<float>(sum[i] / count), 0.0f));
+        out[i] = static_cast<unsigned char>(256.0f * std::min(std::max(v, 0.0f), 0.999f));
+    }
+    return out;
+}
+
+static double psnr(const std::vector<unsigned char>& a, const std::vector<unsigned char>& b) {
+    double mse = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        mse += d * d;
+    }
+    mse /= static_cast<double>(a.size());
+    return mse <= 1.0e-12 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / mse);
+}
+
 int main(int argc, char** argv) {
     int width = 800;
     int height = 450;
@@ -1176,6 +1319,11 @@ int main(int argc, char** argv) {
     double texBudgetMiB = 32.0;          // size of the tile pool (simulated GPU memory); 0 = unlimited
     float lodBias = 0.0f;
     std::string tiledDir = "tiled/";
+    int passes = 1;                      // the samples are split into this many passes
+    size_t loadTilesPerPass = 0;         // streaming budget per pass (tiles); 0 = residency never changes
+    bool texInitialTailOnly = false;     // start with only the always-resident tail instead of a random fill
+    int discardPasses = 0;               // leave the first K passes out of the final image
+    bool compare = false;                // also render with every tile resident and report PSNR
 
     std::vector<std::string> args;
     bool badOption = false;
@@ -1187,6 +1335,15 @@ int main(int argc, char** argv) {
             tiledDir = argv[++i];
             if (tiledDir.back() != '/' && tiledDir.back() != '\\') tiledDir += '/';
         }
+        else if (a == "--passes" && i + 1 < argc) passes = std::atoi(argv[++i]);
+        else if (a == "--tex-load-tiles" && i + 1 < argc) loadTilesPerPass = static_cast<size_t>(std::atoll(argv[++i]));
+        else if (a == "--tex-initial" && i + 1 < argc) {
+            const std::string mode = argv[++i];
+            if (mode == "tail") texInitialTailOnly = true;
+            else if (mode != "random") badOption = true;
+        }
+        else if (a == "--discard-passes" && i + 1 < argc) discardPasses = std::atoi(argv[++i]);
+        else if (a == "--compare") compare = true;
         else if (a.rfind("--", 0) == 0) badOption = true;
         else args.push_back(a);
     }
@@ -1200,9 +1357,10 @@ int main(int argc, char** argv) {
                                         static_cast<float>(std::atof(args[6].c_str())),
                                         static_cast<float>(std::atof(args[7].c_str())));
 
-    if (badOption || width < 1 || height < 1 || samplesPerPixel < 1 || width > 16384 || height > 16384) {
+    if (badOption || passes < 1 || discardPasses < 0 || discardPasses >= passes || width < 1 || height < 1 || samplesPerPixel < 1 || width > 16384 || height > 16384) {
         std::cerr << "Usage: " << argv[0] << " [width] [height] [samples_per_pixel] [output_base] [model.gltf] [view_x view_y view_z]\n"
-                  << "       [--tex-budget-mb N] [--tex-lod-bias F] [--tiled-dir DIR]\n";
+                  << "       [--tex-budget-mb N] [--tex-lod-bias F] [--tiled-dir DIR]\n"
+                  << "       [--passes N] [--tex-load-tiles N] [--tex-initial random|tail] [--discard-passes K] [--compare]\n";
         return EXIT_FAILURE;
     }
     const int maxDepth = 10;
@@ -1276,15 +1434,17 @@ int main(int argc, char** argv) {
               << ", materials: " << materials.size() << ", textures: " << textures.files.size() << "\n";
 
     // ---- 3b. Texture residency: tile pool (simulated GPU memory) + page table ---------
-    std::vector<int> pageTable;
+    std::vector<int> pageTable, slotOwner;
+    std::vector<char> pinned;
     std::vector<unsigned char> poolData;
-    const PoolInfo pool = buildResidency(textures, texBudgetMiB, pageTable, poolData);
+    const PoolInfo pool = buildResidency(textures, texBudgetMiB, texInitialTailOnly, pageTable, poolData,
+                                         slotOwner, pinned);
     const double virtualMiB = static_cast<double>(pool.totalTiles) * pool.tileBytes / (1024.0 * 1024.0);
     const double poolMiB = static_cast<double>(pool.slots) * pool.tileBytes / (1024.0 * 1024.0);
     std::cout << "Texture pool: " << poolMiB << " MiB (" << pool.slots << " tiles) for " << virtualMiB
-              << " MiB of virtual textures (" << pool.totalTiles << " tiles, "
-              << 100.0 * pool.slots / pool.totalTiles << "% resident: " << pool.alwaysResident
-              << " always-resident tail tiles + " << pool.randomResident << " others)\n";
+              << " MiB of virtual textures (" << pool.totalTiles << " tiles); initially "
+              << 100.0 * (pool.alwaysResident + pool.randomResident) / pool.totalTiles << "% resident: "
+              << pool.alwaysResident << " always-resident tail tiles + " << pool.randomResident << " others\n";
 
     std::vector<VTex> vtexHost(textures.files.size());
     for (size_t i = 0; i < textures.files.size(); ++i) {
@@ -1314,14 +1474,13 @@ int main(int argc, char** argv) {
     BVHNode* deviceNodes = nullptr;
     Triangle* deviceTriangles = nullptr;
     PbrMaterial* deviceMaterials = nullptr;
-    unsigned char* devicePixels = nullptr;
     VTex* deviceVTex = nullptr;
     int* devicePageTable = nullptr;
     unsigned char* devicePool = nullptr;
     unsigned long long* deviceCounters = nullptr;
     unsigned int* devicePageUse = nullptr;
-    const size_t pixelBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
-    std::vector<unsigned char> pixels(pixelBytes);
+    const size_t pixelFloats = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
+    float *devicePass = nullptr, *deviceAll = nullptr, *deviceKeep = nullptr;
 
     CUDA_CHECK(cudaMalloc(&deviceSpheres, sizeof(hostSpheres)));
     CUDA_CHECK(cudaMemcpy(deviceSpheres, hostSpheres, sizeof(hostSpheres), cudaMemcpyHostToDevice));
@@ -1331,7 +1490,6 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy(deviceTriangles, triangles.data(), triangles.size() * sizeof(Triangle), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMalloc(&deviceMaterials, materials.size() * sizeof(PbrMaterial)));
     CUDA_CHECK(cudaMemcpy(deviceMaterials, materials.data(), materials.size() * sizeof(PbrMaterial), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMalloc(&devicePixels, pixelBytes));
     CUDA_CHECK(cudaMalloc(&deviceVTex, vtexHost.size() * sizeof(VTex)));
     CUDA_CHECK(cudaMemcpy(deviceVTex, vtexHost.data(), vtexHost.size() * sizeof(VTex), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMalloc(&devicePageTable, pageTable.size() * sizeof(int)));
@@ -1339,10 +1497,12 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&devicePool, poolData.size()));
     CUDA_CHECK(cudaMemcpy(devicePool, poolData.data(), poolData.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMalloc(&deviceCounters, 3 * sizeof(unsigned long long)));
-    CUDA_CHECK(cudaMemset(deviceCounters, 0, 3 * sizeof(unsigned long long)));
     CUDA_CHECK(cudaMalloc(&devicePageUse, pageTable.size() * sizeof(unsigned int)));
-    CUDA_CHECK(cudaMemset(devicePageUse, 0, pageTable.size() * sizeof(unsigned int)));
-    const double uploadMs = msSince(tUpload);
+    CUDA_CHECK(cudaMalloc(&devicePass, pixelFloats * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&deviceAll, pixelFloats * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&deviceKeep, pixelFloats * sizeof(float)));
+    CUDA_CHECK(cudaMemset(deviceAll, 0, pixelFloats * sizeof(float)));
+    CUDA_CHECK(cudaMemset(deviceKeep, 0, pixelFloats * sizeof(float)));
 
     Scene scene{};
     scene.camera = cam;
@@ -1362,33 +1522,144 @@ int main(int argc, char** argv) {
     scene.counters = deviceCounters;
     scene.pageUse = devicePageUse;
 
-    // ---- 5. Render ------------------------------------------------------------------
-    std::cout << "Rendering " << width << "x" << height
-              << ", " << samplesPerPixel << " samples/pixel, max depth " << maxDepth << "...\n";
+    // Reference renderer for --compare: same scene and seeds, but every tile is resident.
+    Scene refScene = scene;
+    unsigned char* refPool = nullptr;
+    int* refPageTable = nullptr;
+    unsigned long long* refCounters = nullptr;
+    unsigned int* refPageUse = nullptr;
+    float *refPass = nullptr, *refAll = nullptr, *refKeep = nullptr;
+    if (compare) {
+        std::vector<int> fullTable, fullOwner;
+        std::vector<char> fullPinned;
+        std::vector<unsigned char> fullPool;
+        buildResidency(textures, 0.0, false, fullTable, fullPool, fullOwner, fullPinned);
+        CUDA_CHECK(cudaMalloc(&refPool, fullPool.size()));
+        CUDA_CHECK(cudaMemcpy(refPool, fullPool.data(), fullPool.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&refPageTable, fullTable.size() * sizeof(int)));
+        CUDA_CHECK(cudaMemcpy(refPageTable, fullTable.data(), fullTable.size() * sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&refCounters, 3 * sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMalloc(&refPageUse, fullTable.size() * sizeof(unsigned int)));
+        CUDA_CHECK(cudaMalloc(&refPass, pixelFloats * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&refAll, pixelFloats * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&refKeep, pixelFloats * sizeof(float)));
+        CUDA_CHECK(cudaMemset(refAll, 0, pixelFloats * sizeof(float)));
+        CUDA_CHECK(cudaMemset(refKeep, 0, pixelFloats * sizeof(float)));
+        refScene.pool = refPool;
+        refScene.pageTable = refPageTable;
+        refScene.counters = refCounters;
+        refScene.pageUse = refPageUse;
+    }
+    const double uploadMs = msSince(tUpload);
+
+    TileStreamer streamer;
+    streamer.init(textures, pageTable, slotOwner, pinned, devicePool, devicePageTable, pool.tileBytes);
+
+    // ---- 5. Render in passes; stream tiles between passes ---------------------------
+    const int sppPerPass = (samplesPerPixel + passes - 1) / passes;
+    std::cout << "Rendering " << width << "x" << height << ": " << passes << " pass(es) x " << sppPerPass
+              << " samples/pixel, max depth " << maxDepth << "; streaming "
+              << (loadTilesPerPass ? "up to " + std::to_string(loadTilesPerPass) + " tiles/pass" : std::string("off"))
+              << (discardPasses ? ", first " + std::to_string(discardPasses) + " pass(es) excluded from the final image"
+                                : std::string()) << "\n";
     dim3 block(16, 16);
     dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
-
+    const int addBlocks = static_cast<int>((pixelFloats + 255) / 256);
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
-    CUDA_CHECK(cudaEventRecord(start));
 
-    renderKernel<<<grid, block>>>(devicePixels, width, height, samplesPerPixel, maxDepth, scene);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaEventRecord(stop));
-    CUDA_CHECK(cudaEventSynchronize(stop));
+    auto runPass = [&](const Scene& sc, float* out, int pass) {
+        CUDA_CHECK(cudaMemset(sc.counters, 0, 3 * sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMemset(const_cast<unsigned int*>(sc.pageUse), 0, pageTable.size() * sizeof(unsigned int)));
+        CUDA_CHECK(cudaEventRecord(start));
+        renderKernel<<<grid, block>>>(out, width, height, sppPerPass, maxDepth, pass, sc);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaEventRecord(stop));
+        CUDA_CHECK(cudaEventSynchronize(stop));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+        return static_cast<double>(ms);
+    };
+    auto fetch = [&](const float* dev, std::vector<float>& host) {
+        host.resize(pixelFloats);
+        CUDA_CHECK(cudaMemcpy(host.data(), dev, pixelFloats * sizeof(float), cudaMemcpyDeviceToHost));
+    };
 
-    float gpuMilliseconds = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&gpuMilliseconds, start, stop));
-    CUDA_CHECK(cudaMemcpy(pixels.data(), devicePixels, pixelBytes, cudaMemcpyDeviceToHost));
+    double renderMs = 0.0, streamMs = 0.0;
+    int keptPasses = 0;
     unsigned long long counters[3] = {0, 0, 0};
-    CUDA_CHECK(cudaMemcpy(counters, deviceCounters, sizeof(counters), cudaMemcpyDeviceToHost));
     std::vector<unsigned int> pageUse(pageTable.size());
-    CUDA_CHECK(cudaMemcpy(pageUse.data(), devicePageUse, pageUse.size() * sizeof(unsigned int), cudaMemcpyDeviceToHost));
+    std::vector<float> hostAll, hostPass, hostRefAll, hostRefPass;
+    std::cout << "Per pass: miss = lookups whose wanted tile was not resident; working set = distinct tiles wanted\n";
 
+    for (int p = 0; p < passes; ++p) {
+        const double ms = runPass(scene, devicePass, p);
+        renderMs += ms;
+        addKernel<<<addBlocks, 256>>>(deviceAll, devicePass, static_cast<int>(pixelFloats));
+        if (p >= discardPasses) {
+            addKernel<<<addBlocks, 256>>>(deviceKeep, devicePass, static_cast<int>(pixelFloats));
+            ++keptPasses;
+        }
+        if (compare) {
+            runPass(refScene, refPass, p);
+            addKernel<<<addBlocks, 256>>>(refAll, refPass, static_cast<int>(pixelFloats));
+            if (p >= discardPasses) addKernel<<<addBlocks, 256>>>(refKeep, refPass, static_cast<int>(pixelFloats));
+        }
+        CUDA_CHECK(cudaGetLastError());
+
+        // runPass() on the reference scene reset nothing of ours; read this pass' feedback.
+        CUDA_CHECK(cudaMemcpy(counters, deviceCounters, sizeof(counters), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(pageUse.data(), devicePageUse, pageUse.size() * sizeof(unsigned int), cudaMemcpyDeviceToHost));
+        size_t workingSet = 0;
+        for (unsigned int u : pageUse) workingSet += u ? 1 : 0;
+
+        const bool last = (p == passes - 1);
+        if (last) reportTileRequests(textures, pageTable, pageUse, pool);   // state the kernel saw
+        StreamStats st;
+        if (last) {
+            st.missing = 0;
+            for (size_t i = 0; i < pageUse.size(); ++i) if (pageUse[i] && pageTable[i] < 0) ++st.missing;
+        } else {
+            st = streamer.update(pageUse, static_cast<unsigned>(p), loadTilesPerPass);
+            streamMs += st.ms;
+        }
+
+        std::printf("  pass %2d/%d  miss %5.1f%%  working set %4zu tiles, missing %4zu | loaded %4zu evicted %4zu blocked %3zu (%.1f MiB, %.1f ms) | render %.1f ms",
+                    p + 1, passes, counters[0] ? 100.0 * counters[1] / counters[0] : 0.0, workingSet, st.missing,
+                    st.loaded, st.evicted, st.blocked, st.mib, st.ms, ms);
+        if (compare) {
+            fetch(deviceAll, hostAll);
+            fetch(refAll, hostRefAll);
+            fetch(devicePass, hostPass);
+            fetch(refPass, hostRefPass);
+            const double n = static_cast<double>(p + 1) * sppPerPass;
+            std::printf(" | PSNR vs full residency: accumulated %.2f dB, this pass alone %.2f dB",
+                        psnr(toDisplay(hostAll, n), toDisplay(hostRefAll, n)),
+                        psnr(toDisplay(hostPass, sppPerPass), toDisplay(hostRefPass, sppPerPass)));
+        }
+        std::printf("\n");
+    }
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
-    CUDA_CHECK(cudaFree(devicePixels));
+
+    // Final image: passes from `discardPasses` on (all passes when it is 0).
+    std::vector<float> hostFinal;
+    fetch(deviceKeep, hostFinal);
+    const double finalSamples = static_cast<double>(keptPasses) * sppPerPass;
+    const std::vector<unsigned char> pixels = toDisplay(hostFinal, finalSamples);
+    if (compare) {
+        std::vector<float> hostRefFinal;
+        fetch(refKeep, hostRefFinal);
+        fetch(deviceAll, hostAll);
+        fetch(refAll, hostRefAll);
+        const double nAll = static_cast<double>(passes) * sppPerPass;
+        std::printf("Final PSNR vs full residency: all %d passes %.2f dB", passes, psnr(toDisplay(hostAll, nAll), toDisplay(hostRefAll, nAll)));
+        if (discardPasses > 0)
+            std::printf(", without the first %d pass(es) %.2f dB", discardPasses, psnr(pixels, toDisplay(hostRefFinal, finalSamples)));
+        std::printf("\n");
+    }
+
     CUDA_CHECK(cudaFree(deviceSpheres));
     CUDA_CHECK(cudaFree(deviceNodes));
     CUDA_CHECK(cudaFree(deviceTriangles));
@@ -1398,6 +1669,18 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaFree(devicePool));
     CUDA_CHECK(cudaFree(deviceCounters));
     CUDA_CHECK(cudaFree(devicePageUse));
+    CUDA_CHECK(cudaFree(devicePass));
+    CUDA_CHECK(cudaFree(deviceAll));
+    CUDA_CHECK(cudaFree(deviceKeep));
+    if (compare) {
+        CUDA_CHECK(cudaFree(refPool));
+        CUDA_CHECK(cudaFree(refPageTable));
+        CUDA_CHECK(cudaFree(refCounters));
+        CUDA_CHECK(cudaFree(refPageUse));
+        CUDA_CHECK(cudaFree(refPass));
+        CUDA_CHECK(cudaFree(refAll));
+        CUDA_CHECK(cudaFree(refKeep));
+    }
 
     // ---- 6. Save --------------------------------------------------------------------
     const std::string bmpName = outputBase + ".bmp";
@@ -1416,10 +1699,10 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
-    std::cout << "Timing (ms): load " << loadMs << ", tile fill " << pool.fillMs
-              << ", BVH " << bvhMs << ", upload " << uploadMs << ", render " << gpuMilliseconds << "\n";
-    reportTileRequests(textures, pageTable, pageUse, pool);
-    std::cout << "Texture tile lookups: " << counters[0] << ", missing at wanted mip: " << counters[1]
+    std::cout << "Timing (ms): load " << loadMs << ", initial tile fill " << pool.fillMs
+              << ", BVH " << bvhMs << ", upload " << uploadMs << ", render " << renderMs
+              << ", tile streaming " << streamMs << "\n";
+    std::cout << "Last pass: texture tile lookups " << counters[0] << ", missing at wanted mip: " << counters[1]
               << " (" << (counters[0] ? 100.0 * counters[1] / counters[0] : 0.0) << "%), average fallback "
               << (counters[1] ? static_cast<double>(counters[2]) / counters[1] : 0.0) << " mip levels\n";
     std::cout << "Saved: " << bmpName << ", " << ppmName << ", " << pngName << "\n";
