@@ -153,6 +153,7 @@ struct Scene {
     int tileSize, border, tileBytes;
     float lodBias;
     unsigned long long* counters;    // lookups, misses, fallbackLevels
+    unsigned int* pageUse;           // per page id: lookups that wanted this tile (hit or miss)
 };
 
 struct HitRecord {
@@ -369,7 +370,7 @@ __device__ float4 sampleMipBilinear(const Scene& scene, const VTex& tex, int mip
     u -= floorf(u);
     v -= floorf(v);
 
-    int m = mip, slot = -1, lx = 0, ly = 0;
+    int m = mip, slot = -1, lx = 0, ly = 0, wantedPage = -1;
     float fx = 0.0f, fy = 0.0f;
     for (;;) {
         const VTexMip& mi = tex.mips[m];
@@ -380,11 +381,25 @@ __device__ float4 sampleMipBilinear(const Scene& scene, const VTex& tex, int mip
         const int x0 = wrapInt(static_cast<int>(x0f), mi.width);
         const int y0 = wrapInt(static_cast<int>(y0f), mi.height);
         const int tx = x0 / T, ty = y0 / T;
-        slot = scene.pageTable[tex.pageOffset + mi.firstTile + ty * mi.tilesX + tx];
+        const int page = tex.pageOffset + mi.firstTile + ty * mi.tilesX + tx;
+        if (m == mip) wantedPage = page;
+        slot = scene.pageTable[page];
         lx = x0 - tx * T + B;   // x0 + 1 stays inside the tile thanks to the 1-texel border
         ly = y0 - ty * T + B;
         if (slot >= 0 || m == tex.mipCount - 1) break;
         ++m;
+    }
+
+    // Miss feedback: record which tile this lookup wanted, hit or miss. The host later compares
+    // this with the page table to get the working set and the list of tiles to load. Lanes that
+    // want the same page are merged into a single atomic.
+    {
+        const unsigned active = __activemask();
+        const unsigned peers = __match_any_sync(active, wantedPage);
+        unsigned laneId;
+        asm("mov.u32 %0, %%laneid;" : "=r"(laneId));
+        if (static_cast<unsigned>(__ffs(peers) - 1) == laneId)
+            atomicAdd(&scene.pageUse[wantedPage], static_cast<unsigned>(__popc(peers)));
     }
 
     stats.lookups++;
@@ -906,6 +921,62 @@ static PoolInfo buildResidency(const TextureLibrary& lib, double budgetMiB,
     return info;
 }
 
+// Host side of the miss feedback: turns the per-page use counters written by the kernel into a
+// working-set report and the ordered list of tiles a loader would have to fetch.
+static void reportTileRequests(const TextureLibrary& lib, const std::vector<int>& pageTable,
+                               const std::vector<unsigned int>& pageUse, const PoolInfo& pool) {
+    struct MipRow { size_t touched = 0, resident = 0, missing = 0; unsigned long long uses = 0, missUses = 0; };
+    std::vector<MipRow> rows(kTtxMaxMips);
+    struct Request { int file, mip; uint32_t tile; unsigned int count; };
+    std::vector<Request> missing;
+    int maxMip = 0;
+
+    for (size_t fi = 0; fi < lib.files.size(); ++fi) {
+        const TtxFile& f = lib.files[fi];
+        for (size_t mi = 0; mi < f.mips.size(); ++mi) {
+            const TtxMip& m = f.mips[mi];
+            const uint32_t count = m.tilesX * m.tilesY;
+            for (uint32_t t = 0; t < count; ++t) {
+                const uint64_t page = f.pageOffset + m.firstTile + t;
+                const unsigned int uses = pageUse[page];
+                if (uses == 0) continue;
+                MipRow& r = rows[mi];
+                maxMip = std::max(maxMip, static_cast<int>(mi));
+                ++r.touched;
+                r.uses += uses;
+                if (pageTable[page] >= 0) {
+                    ++r.resident;
+                } else {
+                    ++r.missing;
+                    r.missUses += uses;
+                    missing.push_back({static_cast<int>(fi), static_cast<int>(mi), t, uses});
+                }
+            }
+        }
+    }
+
+    size_t touched = 0, missingTiles = 0;
+    for (const MipRow& r : rows) { touched += r.touched; missingTiles += r.missing; }
+    const double tileMiB = static_cast<double>(pool.tileBytes) / (1024.0 * 1024.0);
+    std::cout << "Tile requests (what the view wanted at its selected mip):\n";
+    std::cout << "  working set: " << touched << " tiles (" << touched * tileMiB << " MiB), pool holds "
+              << pool.slots << " tiles; missing now: " << missingTiles << " tiles (" << missingTiles * tileMiB << " MiB)\n";
+    std::cout << "  mip  touched  resident  missing  lookups      lookups on missing\n";
+    for (int m = 0; m <= maxMip; ++m) {
+        const MipRow& r = rows[m];
+        std::printf("  %3d  %7zu  %8zu  %7zu  %11llu  %11llu\n", m, r.touched, r.resident, r.missing, r.uses, r.missUses);
+    }
+
+    std::sort(missing.begin(), missing.end(), [](const Request& a, const Request& b) { return a.count > b.count; });
+    std::cout << "  hottest missing tiles (a loader would fetch these first):\n";
+    for (size_t i = 0; i < std::min<size_t>(5, missing.size()); ++i) {
+        const Request& r = missing[i];
+        const TtxMip& m = lib.files[r.file].mips[r.mip];
+        std::printf("    %s mip %d tile (%u,%u): %u lookups\n", lib.files[r.file].path.c_str(), r.mip,
+                    r.tile % m.tilesX, r.tile / m.tilesX, r.count);
+    }
+}
+
 static std::vector<PbrMaterial> loadMaterials(const GltfFile& g, TextureLibrary& lib) {
     std::vector<PbrMaterial> out;
     auto texIndex = [](const json& j, const char* key) -> int {
@@ -1248,6 +1319,7 @@ int main(int argc, char** argv) {
     int* devicePageTable = nullptr;
     unsigned char* devicePool = nullptr;
     unsigned long long* deviceCounters = nullptr;
+    unsigned int* devicePageUse = nullptr;
     const size_t pixelBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
     std::vector<unsigned char> pixels(pixelBytes);
 
@@ -1268,6 +1340,8 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy(devicePool, poolData.data(), poolData.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMalloc(&deviceCounters, 3 * sizeof(unsigned long long)));
     CUDA_CHECK(cudaMemset(deviceCounters, 0, 3 * sizeof(unsigned long long)));
+    CUDA_CHECK(cudaMalloc(&devicePageUse, pageTable.size() * sizeof(unsigned int)));
+    CUDA_CHECK(cudaMemset(devicePageUse, 0, pageTable.size() * sizeof(unsigned int)));
     const double uploadMs = msSince(tUpload);
 
     Scene scene{};
@@ -1286,6 +1360,7 @@ int main(int argc, char** argv) {
     scene.tileBytes = static_cast<int>(pool.tileBytes);
     scene.lodBias = lodBias;
     scene.counters = deviceCounters;
+    scene.pageUse = devicePageUse;
 
     // ---- 5. Render ------------------------------------------------------------------
     std::cout << "Rendering " << width << "x" << height
@@ -1308,6 +1383,8 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy(pixels.data(), devicePixels, pixelBytes, cudaMemcpyDeviceToHost));
     unsigned long long counters[3] = {0, 0, 0};
     CUDA_CHECK(cudaMemcpy(counters, deviceCounters, sizeof(counters), cudaMemcpyDeviceToHost));
+    std::vector<unsigned int> pageUse(pageTable.size());
+    CUDA_CHECK(cudaMemcpy(pageUse.data(), devicePageUse, pageUse.size() * sizeof(unsigned int), cudaMemcpyDeviceToHost));
 
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
@@ -1320,6 +1397,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaFree(devicePageTable));
     CUDA_CHECK(cudaFree(devicePool));
     CUDA_CHECK(cudaFree(deviceCounters));
+    CUDA_CHECK(cudaFree(devicePageUse));
 
     // ---- 6. Save --------------------------------------------------------------------
     const std::string bmpName = outputBase + ".bmp";
@@ -1340,6 +1418,7 @@ int main(int argc, char** argv) {
 
     std::cout << "Timing (ms): load " << loadMs << ", tile fill " << pool.fillMs
               << ", BVH " << bvhMs << ", upload " << uploadMs << ", render " << gpuMilliseconds << "\n";
+    reportTileRequests(textures, pageTable, pageUse, pool);
     std::cout << "Texture tile lookups: " << counters[0] << ", missing at wanted mip: " << counters[1]
               << " (" << (counters[0] ? 100.0 * counters[1] / counters[0] : 0.0) << "%), average fallback "
               << (counters[1] ? static_cast<double>(counters[2]) / counters[1] : 0.0) << " mip levels\n";

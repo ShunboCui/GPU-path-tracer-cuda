@@ -38,8 +38,11 @@ The renderer reads `tiled/<image name>.ttx` and treats them as virtual textures:
 - **Mip selection** uses a ray cone (pixel spread, grown at every bounce), so distant/indirect hits use coarse mips.
 - **Fallback**: if the wanted tile is missing, the sampler walks up to coarser mips. The single-tile tail of every
   mip chain is always resident, so a lookup always succeeds.
+- **Miss feedback**: every lookup counts the tile it wanted (hit or miss) in a per-page device counter. After the
+  render the host prints the working set per mip, how much of it is not resident, and the hottest missing tiles,
+  i.e. exactly what a loader would fetch first.
 - Residency is currently a fixed state: tail tiles plus a deterministic random subset up to the budget.
-  Demand-driven loading (miss requests, LRU eviction, async tile reads) is the next step.
+  Loading the requested tiles, LRU eviction and multi-pass accumulation are the next steps.
 
 ## Run
 
